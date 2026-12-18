@@ -177,6 +177,38 @@ function updateSpoofState(box, measurement) {
 // Drawing
 // ---------------------------------------------------------------------------
 
+// 68-point face mesh from FaceAPI landmarks (iBUG layout)
+function drawMesh(ctx, landmarks) {
+  if (!landmarks?.positions) return;
+  const p = landmarks.positions;
+  const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+  const line = (idx, closed = false) => {
+    ctx.beginPath();
+    idx.forEach((i, n) => (n === 0 ? ctx.moveTo(p[i].x, p[i].y) : ctx.lineTo(p[i].x, p[i].y)));
+    if (closed) ctx.closePath();
+    ctx.stroke();
+  };
+  ctx.save();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(0, 255, 200, 0.7)';
+  line(range(0, 16)); // jaw outline
+  line(range(17, 21)); // right eyebrow
+  line(range(22, 26)); // left eyebrow
+  line(range(27, 30)); // nose bridge
+  line(range(31, 35)); // nose bottom
+  line(range(36, 41), true); // right eye
+  line(range(42, 47), true); // left eye
+  line(range(48, 59), true); // outer lips
+  line(range(60, 67), true); // inner lips
+  ctx.fillStyle = 'rgba(0, 255, 200, 0.9)';
+  for (const pt of p) {
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 1.5, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 // helper function to draw detected faces
 function drawFaces(canvas, data, fps) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -191,6 +223,8 @@ function drawFaces(canvas, data, fps) {
     const spoof = person.spoof;
     const analyzing = !spoof || spoof.skipped || !spoof.ready;
     const color = analyzing ? '#ffb300' : spoof.real ? '#00e676' : '#ff1744';
+    // face mesh (68 landmarks)
+    drawMesh(ctx, person.landmarks);
     // anti-spoof crop area ("hitbox" the model actually sees)
     if (spoof?.rect && !spoof.skipped) {
       ctx.save();
