@@ -28,6 +28,7 @@ const maxSpoofChecks = 2; // anti-spoof checks per frame (keeps FPS up with seve
 let optionsSSDMobileNet;
 let spoofSession;
 const spoofTrackers = []; // per-face smoothed state, matched by position between frames
+let lastProcessLog = 0; // throttle for per-frame process log
 
 // helper function to pretty-print json object to string
 function str(json) {
@@ -41,7 +42,10 @@ function str(json) {
 function log(...txt) {
   console.log(...txt); // eslint-disable-line no-console
   const div = document.getElementById('log');
-  if (div) div.innerHTML += `<br>${txt}`;
+  if (div) {
+    div.innerHTML += `<br>${txt}`;
+    div.scrollTop = div.scrollHeight; // keep the latest line visible
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +164,7 @@ function pruneTrackers() {
 // EMA + hysteresis so a single bad frame cannot flip a real face to FAKE
 function updateSpoofState(box, measurement) {
   const tracker = trackerFor(box);
+  const prevState = tracker.state;
   tracker.ema = tracker.ema === null ? measurement.pReal : spoofEmaAlpha * measurement.pReal + (1 - spoofEmaAlpha) * tracker.ema;
   tracker.count += 1;
   if (tracker.state === null) tracker.state = tracker.ema >= spoofThreshold;
@@ -169,6 +174,7 @@ function updateSpoofState(box, measurement) {
     pReal: tracker.ema,
     real: tracker.state,
     ready: tracker.count >= spoofMinSamples,
+    changed: prevState !== null && prevState !== tracker.state,
     rect: measurement.rect,
   };
 }
@@ -281,8 +287,10 @@ async function detectVideo(video, canvas) {
       .withFaceLandmarks()
       .withFaceExpressions()
       .withAgeAndGender();
+    const detectMs = performance.now() - t0;
     pruneTrackers();
     let checks = 0;
+    let spoofMs = 0;
     for (const person of result) {
       if (!spoofSession || checks >= maxSpoofChecks) continue;
       const { box } = person.detection;
@@ -291,14 +299,31 @@ async function detectVideo(video, canvas) {
         continue;
       }
       checks += 1;
+      const tSpoof = performance.now();
       try {
         person.spoof = updateSpoofState(box, await checkSpoof(video, box));
       } catch (err) {
         person.spoof = null;
       }
+      spoofMs += performance.now() - tSpoof;
     }
-    const fps = 1000 / (performance.now() - t0);
+    const elapsed = performance.now() - t0;
+    const fps = 1000 / elapsed;
     drawFaces(canvas, result, fps.toLocaleString());
+    // process log (throttled so the log stays readable)
+    for (const p of result) {
+      if (p.spoof?.changed) log(`Verdict changed: ${p.spoof.real ? 'REAL' : 'FAKE'} ${Math.round(100 * (p.spoof.real ? p.spoof.pReal : 1 - p.spoof.pReal))}%`);
+    }
+    const now = performance.now();
+    if (now - lastProcessLog >= 1000) {
+      lastProcessLog = now;
+      const verdicts = result.map((p, i) => {
+        if (p.spoof?.skipped) return `face${i + 1}: too small`;
+        if (!p.spoof) return `face${i + 1}: no check`;
+        return `face${i + 1}: ${p.spoof.real ? 'REAL' : 'FAKE'} ${Math.round(100 * (p.spoof.real ? p.spoof.pReal : 1 - p.spoof.pReal))}%`;
+      }).join(' | ');
+      log(`Frame: ${result.length} face(s) | detect ${detectMs.toFixed(0)}ms | spoof ${spoofMs.toFixed(0)}ms | total ${elapsed.toFixed(0)}ms | fps ${fps.toFixed(1)}${verdicts ? ` | ${verdicts}` : ''}`);
+    }
   } catch (err) {
     log(`Detect Error: ${str(err)}`);
   }
