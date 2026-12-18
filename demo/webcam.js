@@ -184,13 +184,13 @@ function updateSpoofState(box, measurement) {
 // ---------------------------------------------------------------------------
 
 // 68-point face mesh from FaceAPI landmarks (iBUG layout)
-function drawMesh(ctx, landmarks) {
+function drawMesh(ctx, landmarks, mx) {
   if (!landmarks?.positions) return;
   const p = landmarks.positions;
   const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
   const line = (idx, closed = false) => {
     ctx.beginPath();
-    idx.forEach((i, n) => (n === 0 ? ctx.moveTo(p[i].x, p[i].y) : ctx.lineTo(p[i].x, p[i].y)));
+    idx.forEach((i, n) => (n === 0 ? ctx.moveTo(mx(p[i].x), p[i].y) : ctx.lineTo(mx(p[i].x), p[i].y)));
     if (closed) ctx.closePath();
     ctx.stroke();
   };
@@ -209,7 +209,7 @@ function drawMesh(ctx, landmarks) {
   ctx.fillStyle = 'rgba(0, 255, 200, 0.9)';
   for (const pt of p) {
     ctx.beginPath();
-    ctx.arc(pt.x, pt.y, 1.5, 0, 2 * Math.PI);
+    ctx.arc(mx(pt.x), pt.y, 1.5, 0, 2 * Math.PI);
     ctx.fill();
   }
   ctx.restore();
@@ -220,6 +220,9 @@ function drawFaces(canvas, data, fps) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  // webcam preview is mirrored (selfie view): mirror x coordinates, keep text readable
+  const mx = (x) => canvas.width - x;
+  const mxr = (x, w) => canvas.width - x - w;
   // draw title
   ctx.font = 'small-caps 20px "Segoe UI"';
   ctx.fillStyle = 'white';
@@ -230,7 +233,7 @@ function drawFaces(canvas, data, fps) {
     const analyzing = !spoof || spoof.skipped || !spoof.ready;
     const color = analyzing ? '#ffb300' : spoof.real ? '#00e676' : '#ff1744';
     // face mesh (68 landmarks)
-    drawMesh(ctx, person.landmarks);
+    drawMesh(ctx, person.landmarks, mx);
     // anti-spoof crop area ("hitbox" the model actually sees)
     if (spoof?.rect && !spoof.skipped) {
       ctx.save();
@@ -238,14 +241,14 @@ function drawFaces(canvas, data, fps) {
       ctx.lineWidth = 1;
       ctx.globalAlpha = 0.7;
       ctx.strokeStyle = color;
-      ctx.strokeRect(spoof.rect.x, spoof.rect.y, spoof.rect.size, spoof.rect.size);
+      ctx.strokeRect(mxr(spoof.rect.x, spoof.rect.size), spoof.rect.y, spoof.rect.size, spoof.rect.size);
       ctx.restore();
     }
     // face hitbox
     ctx.lineWidth = 4;
     ctx.strokeStyle = color;
     ctx.beginPath();
-    ctx.rect(box.x, box.y, box.width, box.height);
+    ctx.rect(mxr(box.x, box.width), box.y, box.width, box.height);
     ctx.stroke();
     // anti-spoof label
     let label;
@@ -257,10 +260,10 @@ function drawFaces(canvas, data, fps) {
     const textWidth = ctx.measureText(label).width;
     ctx.fillStyle = color;
     ctx.globalAlpha = 0.85;
-    ctx.fillRect(box.x, Math.max(0, box.y - 26), textWidth + 12, 22);
+    ctx.fillRect(mxr(box.x, box.width), Math.max(0, box.y - 26), textWidth + 12, 22);
     ctx.globalAlpha = 1;
     ctx.fillStyle = 'black';
-    ctx.fillText(label, box.x + 6, Math.max(18, box.y - 9));
+    ctx.fillText(label, mxr(box.x, box.width) + 6, Math.max(18, box.y - 9));
     // secondary info
     const expression = Object.entries(person.expressions || {}).sort((a, b) => b[1] - a[1]);
     ctx.font = '12px monospace';
@@ -270,7 +273,7 @@ function drawFaces(canvas, data, fps) {
       person.genderProbability !== undefined ? `gender: ${Math.round(100 * person.genderProbability)}% ${person.gender}` : null,
       person.age !== undefined ? `age: ${Math.round(person.age)}y` : null,
     ].filter(Boolean).join('  ');
-    if (info) ctx.fillText(info, box.x, box.y + box.height + 16);
+    if (info) ctx.fillText(info, mxr(box.x, box.width), box.y + box.height + 16);
   }
 }
 
