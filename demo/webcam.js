@@ -19,9 +19,9 @@ const spoofInputSize = 128; // anti-spoof model input resolution
 const spoofCropScales = [1.3, 1.7]; // ensemble of square crops around the face (upstream used 1.5)
 const spoofDisplayScale = 1.5; // crop area drawn as the "hitbox"
 const spoofMinFaceSize = 48; // skip anti-spoofing for faces smaller than this (too low-res)
-const spoofThreshold = 0.5; // smoothed probability of "real" at which a face flips to live
-const spoofFakeThreshold = 0.45; // smoothed probability below which a face flips to fake (hysteresis)
-const spoofEmaAlpha = 0.35; // temporal smoothing factor per face
+const spoofThreshold = 0.5; // smoothed p(real) at/above which a face is REAL
+const spoofFakeThreshold = 0.35; // smoothed p(real) below which a face is FAKE; in between is UNCERTAIN
+const spoofEmaAlpha = 0.3; // temporal smoothing factor per face
 const spoofMinSamples = 3; // frames before a verdict is shown
 const spoofTrackerTtl = 1500; // ms a face may disappear before its smoothed state is dropped
 const maxSpoofChecks = 2; // anti-spoof checks per frame (keeps FPS up with several faces)
@@ -145,7 +145,7 @@ function trackerFor(box) {
     }
   }
   if (!best) {
-    best = { ema: null, count: 0, state: null };
+    best = { ema: null, count: 0, band: undefined };
     spoofTrackers.push(best);
   }
   best.cx = cx;
@@ -161,22 +161,38 @@ function pruneTrackers() {
   }
 }
 
-// EMA + hysteresis so a single bad frame cannot flip a real face to FAKE
+// Three-way verdict: only a confidently low score is FAKE; the middle band is UNCERTAIN
+function spoofBand(pReal) {
+  if (pReal < spoofFakeThreshold) return 'fake';
+  if (pReal < spoofThreshold) return 'uncertain';
+  return 'real';
+}
+
+// EMA smoothing so a single bad frame cannot flip a real face to FAKE
 function updateSpoofState(box, measurement) {
   const tracker = trackerFor(box);
-  const prevState = tracker.state;
+  const prevBand = tracker.band;
   tracker.ema = tracker.ema === null ? measurement.pReal : spoofEmaAlpha * measurement.pReal + (1 - spoofEmaAlpha) * tracker.ema;
   tracker.count += 1;
-  if (tracker.state === null) tracker.state = tracker.ema >= spoofThreshold;
-  else if (tracker.ema < spoofFakeThreshold) tracker.state = false;
-  else if (tracker.ema > spoofThreshold) tracker.state = true;
+  tracker.band = spoofBand(tracker.ema);
   return {
     pReal: tracker.ema,
-    real: tracker.state,
+    band: tracker.band,
+    real: tracker.band === 'real',
     ready: tracker.count >= spoofMinSamples,
-    changed: prevState !== null && prevState !== tracker.state,
+    changed: prevBand !== undefined && prevBand !== tracker.band,
     rect: measurement.rect,
   };
+}
+
+// Short human-readable verdict used for labels and logs
+function spoofText(spoof) {
+  if (!spoof) return 'NO CHECK';
+  if (spoof.skipped) return 'TOO SMALL';
+  if (!spoof.ready) return `ANALYZING ${Math.round(100 * spoof.pReal)}%`;
+  if (spoof.band === 'real') return `REAL ${Math.round(100 * spoof.pReal)}%`;
+  if (spoof.band === 'fake') return `FAKE ${Math.round(100 * (1 - spoof.pReal))}%`;
+  return `UNCERTAIN ${Math.round(100 * spoof.pReal)}%`;
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +247,7 @@ function drawFaces(canvas, data, fps) {
     const { box } = person.detection;
     const spoof = person.spoof;
     const analyzing = !spoof || spoof.skipped || !spoof.ready;
-    const color = analyzing ? '#ffb300' : spoof.real ? '#00e676' : '#ff1744';
+    const color = analyzing || spoof.band === 'uncertain' ? '#ffb300' : spoof.band === 'real' ? '#00e676' : '#ff1744';
     // face mesh (68 landmarks)
     drawMesh(ctx, person.landmarks, mx);
     // anti-spoof crop area ("hitbox" the model actually sees)
@@ -251,11 +267,7 @@ function drawFaces(canvas, data, fps) {
     ctx.rect(mxr(box.x, box.width), box.y, box.width, box.height);
     ctx.stroke();
     // anti-spoof label
-    let label;
-    if (spoof?.skipped) label = 'TOO SMALL';
-    else if (!spoof) label = 'NO CHECK';
-    else if (!spoof.ready) label = `ANALYZING ${Math.round(100 * spoof.pReal)}%`;
-    else label = `${spoof.real ? 'REAL' : 'FAKE'} ${Math.round(100 * (spoof.real ? spoof.pReal : 1 - spoof.pReal))}%`;
+    const label = spoofText(spoof);
     ctx.font = 'bold 18px monospace';
     const textWidth = ctx.measureText(label).width;
     ctx.fillStyle = color;
@@ -315,16 +327,12 @@ async function detectVideo(video, canvas) {
     drawFaces(canvas, result, fps.toLocaleString());
     // process log (throttled so the log stays readable)
     for (const p of result) {
-      if (p.spoof?.changed) log(`Verdict changed: ${p.spoof.real ? 'REAL' : 'FAKE'} ${Math.round(100 * (p.spoof.real ? p.spoof.pReal : 1 - p.spoof.pReal))}%`);
+      if (p.spoof?.changed) log(`Verdict changed: ${spoofText(p.spoof)}`);
     }
     const now = performance.now();
     if (now - lastProcessLog >= 1000) {
       lastProcessLog = now;
-      const verdicts = result.map((p, i) => {
-        if (p.spoof?.skipped) return `face${i + 1}: too small`;
-        if (!p.spoof) return `face${i + 1}: no check`;
-        return `face${i + 1}: ${p.spoof.real ? 'REAL' : 'FAKE'} ${Math.round(100 * (p.spoof.real ? p.spoof.pReal : 1 - p.spoof.pReal))}%`;
-      }).join(' | ');
+      const verdicts = result.map((p, i) => `face${i + 1}: ${spoofText(p.spoof)}`).join(' | ');
       log(`Frame: ${result.length} face(s) | detect ${detectMs.toFixed(0)}ms | spoof ${spoofMs.toFixed(0)}ms | total ${elapsed.toFixed(0)}ms | fps ${fps.toFixed(1)}${verdicts ? ` | ${verdicts}` : ''}`);
     }
   } catch (err) {
