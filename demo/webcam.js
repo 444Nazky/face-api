@@ -16,11 +16,18 @@ const antiSpoofOrtPath = './ort/'; // onnxruntime-web distribution (ort.min.js +
 const minScore = 0.2; // minimum score
 const maxResults = 5; // maximum number of results to return
 const spoofInputSize = 128; // anti-spoof model input resolution
-const spoofCropScale = 1.5; // square crop around face, matches increased_crop(bbox_inc=1.5)
-const spoofThreshold = 0.5; // probability of "real" above which a face is considered live
+const spoofCropScales = [1.3, 1.7]; // ensemble of square crops around the face (upstream used 1.5)
+const spoofDisplayScale = 1.5; // crop area drawn as the "hitbox"
+const spoofMinFaceSize = 48; // skip anti-spoofing for faces smaller than this (too low-res)
+const spoofThreshold = 0.5; // smoothed probability of "real" at which a face flips to live
+const spoofFakeThreshold = 0.45; // smoothed probability below which a face flips to fake (hysteresis)
+const spoofEmaAlpha = 0.35; // temporal smoothing factor per face
+const spoofMinSamples = 3; // frames before a verdict is shown
+const spoofTrackerTtl = 1500; // ms a face may disappear before its smoothed state is dropped
 const maxSpoofChecks = 2; // anti-spoof checks per frame (keeps FPS up with several faces)
 let optionsSSDMobileNet;
 let spoofSession;
+const spoofTrackers = []; // per-face smoothed state, matched by position between frames
 
 // helper function to pretty-print json object to string
 function str(json) {
@@ -100,17 +107,70 @@ function canvasToTensor(canvas) {
   return new ort.Tensor('float32', chw, [1, 3, size, size]);
 }
 
-async function checkSpoof(video, box) {
-  if (!spoofSession) return null;
-  const { canvas, rect } = cropFace(video, box, spoofCropScale);
+async function predictRealProbability(video, box, inc) {
+  const { canvas } = cropFace(video, box, inc);
   const tensor = canvasToTensor(canvas);
   const output = await spoofSession.run({ input: tensor });
-  const logits = output.output.data; // [p_real, p_fake] logits
+  const logits = output.output.data; // [real, fake] logits
   const max = Math.max(logits[0], logits[1]);
   const e0 = Math.exp(logits[0] - max);
   const e1 = Math.exp(logits[1] - max);
-  const pReal = e0 / (e0 + e1);
-  return { real: pReal >= spoofThreshold, pReal, rect };
+  return e0 / (e0 + e1);
+}
+
+// Average several crop scales so the result does not hinge on one bbox geometry
+async function checkSpoof(video, box) {
+  if (!spoofSession) return null;
+  const scores = await Promise.all(spoofCropScales.map((inc) => predictRealProbability(video, box, inc)));
+  const pReal = scores.reduce((a, b) => a + b, 0) / scores.length;
+  return { pReal, rect: faceCropRect(box, spoofDisplayScale) };
+}
+
+// Match a detection to the smoothed state of the same face from previous frames
+function trackerFor(box) {
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+  const maxDist = Math.max(box.width, box.height) * 0.75;
+  let best = null;
+  let bestDist = Infinity;
+  for (const tracker of spoofTrackers) {
+    const dist = Math.hypot(tracker.cx - cx, tracker.cy - cy);
+    if (dist < maxDist && dist < bestDist) {
+      best = tracker;
+      bestDist = dist;
+    }
+  }
+  if (!best) {
+    best = { ema: null, count: 0, state: null };
+    spoofTrackers.push(best);
+  }
+  best.cx = cx;
+  best.cy = cy;
+  best.lastSeen = performance.now();
+  return best;
+}
+
+function pruneTrackers() {
+  const now = performance.now();
+  for (let i = spoofTrackers.length - 1; i >= 0; i--) {
+    if (now - spoofTrackers[i].lastSeen > spoofTrackerTtl) spoofTrackers.splice(i, 1);
+  }
+}
+
+// EMA + hysteresis so a single bad frame cannot flip a real face to FAKE
+function updateSpoofState(box, measurement) {
+  const tracker = trackerFor(box);
+  tracker.ema = tracker.ema === null ? measurement.pReal : spoofEmaAlpha * measurement.pReal + (1 - spoofEmaAlpha) * tracker.ema;
+  tracker.count += 1;
+  if (tracker.state === null) tracker.state = tracker.ema >= spoofThreshold;
+  else if (tracker.ema < spoofFakeThreshold) tracker.state = false;
+  else if (tracker.ema > spoofThreshold) tracker.state = true;
+  return {
+    pReal: tracker.ema,
+    real: tracker.state,
+    ready: tracker.count >= spoofMinSamples,
+    rect: measurement.rect,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -129,9 +189,10 @@ function drawFaces(canvas, data, fps) {
   for (const person of data) {
     const { box } = person.detection;
     const spoof = person.spoof;
-    const color = !spoof ? '#ffb300' : spoof.real ? '#00e676' : '#ff1744';
+    const analyzing = !spoof || spoof.skipped || !spoof.ready;
+    const color = analyzing ? '#ffb300' : spoof.real ? '#00e676' : '#ff1744';
     // anti-spoof crop area ("hitbox" the model actually sees)
-    if (spoof?.rect) {
+    if (spoof?.rect && !spoof.skipped) {
       ctx.save();
       ctx.setLineDash([6, 6]);
       ctx.lineWidth = 1;
@@ -147,7 +208,11 @@ function drawFaces(canvas, data, fps) {
     ctx.rect(box.x, box.y, box.width, box.height);
     ctx.stroke();
     // anti-spoof label
-    const label = !spoof ? 'CHECKING...' : `${spoof.real ? 'REAL' : 'FAKE'} ${Math.round((spoof.real ? spoof.pReal : 1 - spoof.pReal) * 100)}%`;
+    let label;
+    if (spoof?.skipped) label = 'TOO SMALL';
+    else if (!spoof) label = 'NO CHECK';
+    else if (!spoof.ready) label = `ANALYZING ${Math.round(100 * spoof.pReal)}%`;
+    else label = `${spoof.real ? 'REAL' : 'FAKE'} ${Math.round(100 * (spoof.real ? spoof.pReal : 1 - spoof.pReal))}%`;
     ctx.font = 'bold 18px monospace';
     const textWidth = ctx.measureText(label).width;
     ctx.fillStyle = color;
@@ -182,15 +247,20 @@ async function detectVideo(video, canvas) {
       .withFaceLandmarks()
       .withFaceExpressions()
       .withAgeAndGender();
+    pruneTrackers();
     let checks = 0;
     for (const person of result) {
-      if (spoofSession && checks < maxSpoofChecks) {
-        checks += 1;
-        try {
-          person.spoof = await checkSpoof(video, person.detection.box);
-        } catch (err) {
-          person.spoof = null;
-        }
+      if (!spoofSession || checks >= maxSpoofChecks) continue;
+      const { box } = person.detection;
+      if (Math.min(box.width, box.height) < spoofMinFaceSize) {
+        person.spoof = { skipped: true, rect: faceCropRect(box, spoofDisplayScale) };
+        continue;
+      }
+      checks += 1;
+      try {
+        person.spoof = updateSpoofState(box, await checkSpoof(video, box));
+      } catch (err) {
+        person.spoof = null;
       }
     }
     const fps = 1000 / (performance.now() - t0);
